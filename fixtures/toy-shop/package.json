@@ -1,0 +1,10 @@
+{
+  "name": "toy-shop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A tiny shopping cart library.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

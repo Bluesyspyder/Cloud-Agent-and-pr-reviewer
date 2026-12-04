@@ -1,0 +1,11 @@
+{
+  "name": "@cloud-agent/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@cloud-agent/core": "*",
+    "@cloud-agent/github": "*",
+    "smee-client": "*"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "@cloud-agent/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@cloud-agent/core": "*",
+    "@cloud-agent/tools": "*",
+    "@cloud-agent/sandbox": "*"
+  }
+}

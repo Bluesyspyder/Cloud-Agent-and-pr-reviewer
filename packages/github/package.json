@@ -1,0 +1,15 @@
+{
+  "name": "@cloud-agent/github",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@cloud-agent/core": "*",
+    "@cloud-agent/sandbox": "*",
+    "@cloud-agent/tools": "*",
+    "@octokit/app": "*"
+  }
+}
