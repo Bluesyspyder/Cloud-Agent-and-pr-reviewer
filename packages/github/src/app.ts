@@ -52,3 +52,29 @@ export async function installationToken(octokit: InstallationOctokit): Promise<s
   const auth = (await octokit.auth({ type: "installation" })) as { token: string };
   return auth.token;
 }
+
+export interface InstalledRepo {
+  installationId: number;
+  owner: string;
+  repo: string;
+  fullName: string;
+  defaultBranch: string;
+}
+
+/** Every repository the App can currently act on, across all installations (Phase 4's "New task" repo picker). */
+export async function listInstalledRepos(app: App): Promise<InstalledRepo[]> {
+  const repos: InstalledRepo[] = [];
+  for await (const { octokit, installation } of app.eachInstallation.iterator()) {
+    const { data } = await octokit.request("GET /installation/repositories");
+    for (const r of data.repositories) {
+      repos.push({
+        installationId: installation.id,
+        owner: r.owner.login,
+        repo: r.name,
+        fullName: r.full_name,
+        defaultBranch: r.default_branch,
+      });
+    }
+  }
+  return repos;
+}

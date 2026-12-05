@@ -1,6 +1,6 @@
 # Cloud Coding Agent + PR Reviewer
 
-A hand-built coding agent that will grow into a cloud agent (issue in → PR out) and a PR reviewer. See [PROJECT_PLAN.md](PROJECT_PLAN.md) for the full plan. This repo currently covers **Phase 0** (core concepts), **Phase 1** (a CLI coding agent), **Phase 2** (running the agent's tools in a Docker sandbox) and **Phase 3** (a GitHub App: label an issue, get a pull request).
+A hand-built coding agent that will grow into a cloud agent (issue in → PR out) and a PR reviewer. See [PROJECT_PLAN.md](PROJECT_PLAN.md) for the full plan. This repo currently covers **Phase 0** (core concepts), **Phase 1** (a CLI coding agent), **Phase 2** (running the agent's tools in a Docker sandbox), **Phase 3** (a GitHub App: label an issue, get a pull request) and **Phase 4** (a Postgres + Redis/BullMQ backend split into `api` and `worker`, with a web UI: start a task, watch it live, get a PR + diff).
 
 ## Setup
 
@@ -66,7 +66,12 @@ packages/agent-core/    runAgent(): the loop, events, prompt, pricing
 packages/tools/         list_files, read_file, search, edit_file, write_file, bash + LocalWorkspace
 packages/sandbox/       DockerWorkspace + the sandbox image (docker/Dockerfile)
 packages/github/        webhook signatures, triggers, issue prompt, App auth, issue -> PR task
-apps/server/            webhook server (npm run server) + GitHub App setup (npm run github:setup)
+packages/db/            Postgres schema (tasks, task_events), queries, migration
+packages/queue/         BullMQ queue + Redis pub/sub event bus
+apps/server/            Phase 3: one process, webhook -> runs the agent in-process
+apps/api/                Phase 4: webhooks, REST, SSE (npm run api) -- never runs the agent itself
+apps/worker/            Phase 4: BullMQ consumer that actually runs tasks (npm run worker)
+apps/web/public/        Phase 4's web UI: plain HTML/CSS/JS served by apps/api
 apps/cli/               terminal UI: prints events, asks approval, writes run logs
 fixtures/toy-shop/      tiny repo with 4 planted bugs (answer key: fixtures/BUGS.md)
 scripts/reset-toy.mjs   fresh copy of the toy repo in .scratch/
@@ -74,7 +79,7 @@ scripts/reset-toy.mjs   fresh copy of the toy repo in .scratch/
 
 ### How the pieces fit
 
-- **`runAgent(options)`** ([loop.ts](packages/agent-core/src/loop.ts)) is an async generator, and it doesn't know which model it's talking to. It yields events (`turn_start`, `thinking_delta`, `text_delta`, `tool_call`, `tool_result`, `usage`, `retry`), and the last one is always `done` with the result. The CLI prints them. In Phase 4 the worker will store them in Postgres and stream them to the browser instead.
+- **`runAgent(options)`** ([loop.ts](packages/agent-core/src/loop.ts)) is an async generator, and it doesn't know which model it's talking to. It yields events (`turn_start`, `thinking_delta`, `text_delta`, `tool_call`, `tool_result`, `usage`, `retry`), and the last one is always `done` with the result. The CLI prints them; Phase 4's worker stores them in Postgres and streams them to the browser instead -- same events, two different consumers.
 - **Tools** ([file-tools.ts](packages/tools/src/file-tools.ts), [bash.ts](packages/tools/src/bash.ts)) are a Zod schema plus a `run` function. The schema is converted to JSON Schema for the API, and the same schema validates the model's input before `run` is called.
 - **`Workspace`** ([types.ts](packages/agent-core/src/types.ts)) is the only way tools reach files and processes. Today that's `LocalWorkspace`, a folder on disk. In Phase 2 you'll write `DockerWorkspace` with the same methods, and nothing else changes.
 
@@ -190,8 +195,72 @@ On GitHub, open an issue (for example "Cart tests fail: same item added twice sh
 
 Tasks currently run one at a time inside the server process. That's fine for one repo. Phase 4 moves them to a Redis + BullMQ queue and a separate worker.
 
-## Next: Phase 4 (backend, queue, web UI)
+## Phase 4: backend, queue, web UI (weeks 8–10)
 
-1. Split into `api` (webhooks, REST, SSE) and `worker` (runs tasks) processes, with Postgres (`tasks`, `task_events`) and Redis + BullMQ.
-2. The worker stores every agent event and publishes it. The browser watches a task live over Server-Sent Events.
-3. Web UI: sign in with GitHub, a repo list, "New task", a task list, and a live log and diff per task. Add cancel, per-user concurrency limits and cost caps.
+Phase 3's server does everything in one process: verify the webhook, run the
+agent, comment. That's fine for one repo, but it can't show you a task while
+it runs, survive a restart mid-task, or run more than one task at a time.
+Phase 4 splits it in two:
+
+```
+browser ──login──▶ apps/api ──REST──▶ Postgres (tasks, task_events)
+   ▲                   │                      ▲
+   │ SSE                enqueue (BullMQ)       │ append every event
+   └── apps/api ◀── Redis pub/sub ◀── apps/worker ──▶ sandbox ──▶ GitHub
+                                      (the ONLY process that runs the agent)
+```
+
+- **`apps/api`** ([index.ts](apps/api/src/index.ts)) answers GitHub and the browser. Its webhook handler does the *minimum*: verify the signature, decide whether to trigger, save one row, queue one job, return. It never fetches the issue body or touches a sandbox -- that's the lesson from [PROJECT_PLAN.md](PROJECT_PLAN.md)'s backend-architecture notes: a webhook handler that does real work risks missing GitHub's ~10s timeout.
+- **`apps/worker`** ([index.ts](apps/worker/src/index.ts)) is a BullMQ `Worker` that does everything slow: fetches the issue (for a webhook task), runs the sandboxed agent, pushes the branch, opens the PR. It calls `onEvent` for every `AgentEvent` the loop yields, which [appendEvent](packages/db/src/queries.ts) stores (with an incrementing `seq`, so the log replays in order) and `publishTaskEvent` fans out over Redis for anyone watching live.
+- **Event-sourced + pub/sub, not one or the other:** Postgres is the durable log (a browser tab that opens after the task finished still sees the whole thing); Redis pub/sub is only for *new* events reaching tabs that are open *right now*. `GET /api/tasks/:id/stream` reads the backlog first, then forwards live events on the same connection -- a refresh never loses history.
+- **Cancel:** the browser's Cancel button sets `cancel_requested` on the row; the worker polls it every 1.5s and aborts an `AbortSignal` that `runAgent` already understood in Phase 1 (it was built for Ctrl+C).
+- **Concurrency and cost:** `AGENT_CONCURRENCY` limits how many tasks one worker process runs at once (BullMQ's `Worker` option); `AGENT_MAX_COST_USD` still caps a single run, as before. True *per-user* limits don't mean much yet -- see the auth note below.
+
+### One-time setup
+
+```bash
+npm run db:up      # Postgres in Docker, localhost:55432
+npm run redis:up   # Redis in Docker, localhost:6379
+npm run db:migrate # creates the tasks / task_events tables
+```
+
+`DATABASE_URL` and `REDIS_URL` both default to those local containers; point
+either at a hosted service (Supabase, Railway, Upstash, ...) to persist tasks
+beyond your laptop. Set `API_ADMIN_PASSWORD` in `.env`, or let the api process
+generate one each run and print it to its console.
+
+### Run it
+
+```bash
+npm run worker   # one terminal
+npm run api      # another terminal
+```
+
+Open **http://localhost:3000**, sign in, and either label an issue `agent` on
+a repo the GitHub App is installed on (same as Phase 3), or click **+ New
+task** to type an instruction straight into the browser. Watch the live log,
+then the diff and PR link once it's done.
+
+Phase 3's `npm run server` and Phase 4's `npm run api` + `npm run worker` are
+**alternatives**, not a pair -- both default to port 3000 and both read the
+same `SMEE_URL`, so running both at once double-processes every webhook.
+
+### A scope decision: no real "Sign in with GitHub" yet
+
+The plan calls for GitHub OAuth sign-in. That needs the App's **client id and
+secret**, which GitHub only shows once, at creation -- and `github:setup`'s
+manifest flow didn't save them (see [setup.ts](apps/server/src/setup.ts)).
+For a tool with exactly one operator, a password behind a session cookie
+teaches the same mechanism (cookies, sessions, an auth gate in front of REST
+*and* SSE) for far less setup. To switch to real GitHub OAuth later: add
+`client_id`/`client_secret` to what `setup.ts` saves (GitHub's manifest
+conversion response already includes them), then swap `/api/login`'s password
+check for the standard `/login/oauth/authorize` redirect -- nothing else in
+`apps/api` needs to change, since everything downstream only checks "is there
+a valid session cookie".
+
+## Next: Phase 5 (PR reviewer)
+
+1. React to `pull_request` webhook events (opened, synchronize) the same way Phase 3 reacts to issues.
+2. Checkout the PR's diff, run checks (lint/tests) read-only, and ask the model for a structured verdict (summary + inline comments tied to diff lines).
+3. Post it with the Pull Request Reviews API; dedupe so re-pushing doesn't repeat old comments; filter low-confidence findings (precision over recall).

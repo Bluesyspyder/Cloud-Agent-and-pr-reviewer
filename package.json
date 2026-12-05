@@ -19,10 +19,18 @@
     "sandbox:build": "docker build -t cloud-agent-sandbox:latest packages/sandbox/docker",
     "toy:sandbox": "node scripts/reset-toy.mjs && tsx apps/cli/src/index.ts --sandbox docker --workspace .scratch/toy-shop \"Make the failing tests in test/cart.test.ts pass.\"",
     "server": "tsx apps/server/src/index.ts",
-    "github:setup": "tsx apps/server/src/setup.ts"
+    "github:setup": "tsx apps/server/src/setup.ts",
+    "db:up": "docker run -d --name cloud-agent-postgres -p 55432:5432 -e POSTGRES_USER=agent -e POSTGRES_PASSWORD=agent -e POSTGRES_DB=cloud_agent postgres:16-alpine",
+    "db:down": "docker rm -f cloud-agent-postgres",
+    "db:migrate": "tsx packages/db/src/migrate.ts",
+    "redis:up": "docker run -d --name cloud-agent-redis -p 6379:6379 redis:7-alpine",
+    "redis:down": "docker rm -f cloud-agent-redis",
+    "api": "tsx apps/api/src/index.ts",
+    "worker": "tsx apps/worker/src/index.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.19.0",
     "typescript": "^5.9.0",
     "vitest": "^3.2.0"
@@ -31,6 +39,9 @@
     "@anthropic-ai/sdk": "^1.14.0",
     "@google/genai": "^3.6.1",
     "@octokit/app": "^16.1.4",
+    "bullmq": "^6.7.12",
+    "ioredis": "^6.1.1",
+    "pg": "^8.23.1",
     "smee-client": "^5.0.0",
     "zod": "^4.0.0"
   }

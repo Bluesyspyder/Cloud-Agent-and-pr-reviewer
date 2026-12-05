@@ -1,0 +1,13 @@
+{
+  "name": "@cloud-agent/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@cloud-agent/core": "*",
+    "@cloud-agent/db": "*",
+    "@cloud-agent/github": "*",
+    "@cloud-agent/queue": "*",
+    "bullmq": "*"
+  }
+}

@@ -50,6 +50,20 @@ export function buildIssueTask(issue: IssueData, extraInstructions?: string, tri
     .join("\n");
 }
 
+/**
+ * Build the agent's task from a web UI form (Phase 4's "New task"), typed by
+ * the signed-in operator rather than an arbitrary GitHub user. There's no
+ * issue to quote and nothing to wrap as untrusted: whoever can reach the UI
+ * already has the password, so this is the same trust level as the CLI.
+ */
+export function buildManualTask(instructions: string): string {
+  return [
+    instructions.trim(),
+    "",
+    "Do not commit, create branches or push: your changes are collected and turned into a pull request automatically. Your final summary becomes the pull request description.",
+  ].join("\n");
+}
+
 /** Neutralise tags that could close our wrapper, and cap the length. */
 function untrusted(text: string): string {
   const capped = text.length > MAX_BODY_CHARS ? text.slice(0, MAX_BODY_CHARS) + "\n[... truncated ...]" : text;
