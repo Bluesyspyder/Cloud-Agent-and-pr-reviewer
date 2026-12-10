@@ -75,3 +75,58 @@ function baseFields(p: Payload): Omit<IssueTrigger, "triggeredBy"> | undefined {
     issueNumber: p.issue.number,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 5: review a pull request automatically. No opt-in label needed --
+// every PR on a repo the App is installed on gets reviewed, same as a human
+// reviewer would. (Unlike the coding agent, this can't be pointed at hostile
+// instructions to do anything beyond posting a comment: it never pushes.)
+// ---------------------------------------------------------------------------
+
+const REVIEWABLE_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review"]);
+
+export interface PrTrigger {
+  installationId: number;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  baseBranch: string;
+  authorLogin: string;
+  authorIsBot: boolean;
+}
+
+export type PrTriggerDecision = { trigger: PrTrigger } | { ignore: string };
+
+interface PrPayload {
+  action?: string;
+  installation?: { id: number };
+  repository?: { name: string; owner: { login: string } };
+  pull_request?: {
+    number: number;
+    draft?: boolean;
+    head: { sha: string };
+    base: { ref: string };
+    user?: { login: string; type: string };
+  };
+}
+
+export function decidePrReviewTrigger(event: string, payload: PrPayload): PrTriggerDecision {
+  if (event !== "pull_request") return { ignore: `event ${event} is not pull_request` };
+  if (!payload.installation || !payload.repository || !payload.pull_request) return { ignore: "missing installation, repository or pull_request" };
+  if (!REVIEWABLE_ACTIONS.has(payload.action ?? "")) return { ignore: `action "${payload.action}" doesn't need a review` };
+  if (payload.pull_request.draft) return { ignore: "draft PR" };
+  const pr = payload.pull_request;
+  return {
+    trigger: {
+      installationId: payload.installation.id,
+      owner: payload.repository.owner.login,
+      repo: payload.repository.name,
+      prNumber: pr.number,
+      headSha: pr.head.sha,
+      baseBranch: pr.base.ref,
+      authorLogin: pr.user?.login ?? "unknown",
+      authorIsBot: pr.user?.type === "Bot",
+    },
+  };
+}

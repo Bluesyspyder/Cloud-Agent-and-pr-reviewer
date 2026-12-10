@@ -64,12 +64,18 @@ export function buildManualTask(instructions: string): string {
   ].join("\n");
 }
 
-/** Neutralise tags that could close our wrapper, and cap the length. */
-function untrusted(text: string): string {
+/**
+ * Neutralise tags that could close our wrapper, and cap the length. Exported
+ * so other untrusted-content wrappers (the Phase 5 reviewer's PR prompt) can
+ * reuse the same defence instead of re-inventing it; pass the set of tag
+ * names your OWN wrapper uses, so closing tags for THOSE get neutralised too.
+ */
+export function untrusted(text: string, ownTags = ["issue", "title", "body", "comments?"]): string {
   const capped = text.length > MAX_BODY_CHARS ? text.slice(0, MAX_BODY_CHARS) + "\n[... truncated ...]" : text;
-  return capped.replace(/<\s*\/?\s*(issue|title|body|comments?)\b[^>]*>/gi, (m) => m.replace(/</g, "‹").replace(/>/g, "›"));
+  const pattern = new RegExp(`<\\s*/?\\s*(${ownTags.join("|")})\\b[^>]*>`, "gi");
+  return capped.replace(pattern, (m) => m.replace(/</g, "‹").replace(/>/g, "›"));
 }
 
-function attr(s: string): string {
+export function attr(s: string): string {
   return s.replace(/[^\w.-]/g, "");
 }

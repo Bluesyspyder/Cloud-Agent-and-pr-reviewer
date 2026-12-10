@@ -2,12 +2,19 @@ import { Queue } from "bullmq";
 import { createRedis } from "./redis.ts";
 
 export const TASK_QUEUE_NAME = "agent-tasks";
+export const REVIEW_QUEUE_NAME = "pr-reviews";
 
-let queue: Queue | undefined;
+let taskQueue: Queue | undefined;
+let reviewQueue: Queue | undefined;
 
 function getTaskQueue(): Queue {
-  queue ??= new Queue(TASK_QUEUE_NAME, { connection: createRedis() });
-  return queue;
+  taskQueue ??= new Queue(TASK_QUEUE_NAME, { connection: createRedis() });
+  return taskQueue;
+}
+
+function getReviewQueue(): Queue {
+  reviewQueue ??= new Queue(REVIEW_QUEUE_NAME, { connection: createRedis() });
+  return reviewQueue;
 }
 
 /**
@@ -25,7 +32,18 @@ export async function enqueueTask(taskId: number): Promise<void> {
   );
 }
 
+/** Same idempotency trick as enqueueTask, for Phase 5's pr_reviews rows. */
+export async function enqueueReview(reviewId: number): Promise<void> {
+  await getReviewQueue().add(
+    "run-review",
+    { reviewId },
+    { jobId: `review-${reviewId}`, removeOnComplete: 500, removeOnFail: 500 },
+  );
+}
+
 export async function closeQueue(): Promise<void> {
-  await queue?.close();
-  queue = undefined;
+  await taskQueue?.close();
+  await reviewQueue?.close();
+  taskQueue = undefined;
+  reviewQueue = undefined;
 }

@@ -8,6 +8,7 @@
     "@cloud-agent/db": "*",
     "@cloud-agent/github": "*",
     "@cloud-agent/queue": "*",
+    "@cloud-agent/reviewer": "*",
     "bullmq": "*"
   }
 }

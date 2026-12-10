@@ -44,6 +44,25 @@ export async function commitAndPush(
   if (res.exitCode !== 0) throw new Error(`git commit/push failed: ${res.stderr.trim()}`);
 }
 
+/**
+ * Clone and check out a specific ref (used by the Phase 5 reviewer).
+ * `refs/pull/<N>/head` is exposed by GitHub on the BASE repo for every open
+ * PR, including ones from a fork, so this works without ever touching the
+ * fork or needing broader permissions. Returns the exact commit checked out.
+ */
+export async function cloneRepoAtRef(ws: Workspace, owner: string, repo: string, ref: string, token: string): Promise<string> {
+  const script = [
+    "set -e",
+    `${GIT_AUTH} clone --quiet --no-tags --depth 1 https://github.com/${owner}/${repo}.git .`,
+    `${GIT_AUTH} fetch --quiet --depth 1 origin ${shq(ref)}`,
+    "git checkout --quiet FETCH_HEAD",
+    "git rev-parse HEAD",
+  ].join("\n");
+  const res = await ws.exec(script, { timeoutMs: 180_000, env: { GIT_TOKEN: token } });
+  if (res.exitCode !== 0) throw new Error(`git clone/checkout failed: ${res.stderr.trim()}`);
+  return res.stdout.trim();
+}
+
 function shq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }

@@ -16,3 +16,13 @@ export {
   type TaskStatus,
   type StoredEvent,
 } from "./queries.ts";
+export {
+  createPrReview,
+  getPrReview,
+  markPrReviewRunning,
+  finishPrReview,
+  type PrReview,
+  type NewPrReview,
+  type PrReviewStatus,
+  type ReviewVerdict as PrReviewVerdict,
+} from "./pr-review-queries.ts";

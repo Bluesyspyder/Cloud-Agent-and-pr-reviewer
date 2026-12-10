@@ -12,17 +12,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import SmeeClient from "smee-client";
 import { createProviderFromEnv, loadProjectEnv, type AgentEvent } from "@cloud-agent/core";
-import { getTask, listTasks, listEvents, createTask, requestCancel, migrate } from "@cloud-agent/db";
+import { getTask, listTasks, listEvents, createTask, requestCancel, createPrReview, migrate } from "@cloud-agent/db";
 import {
   createGitHubApp,
   decideTrigger,
+  decidePrReviewTrigger,
   listInstalledRepos,
   loadGitHubAppConfig,
   buildManualTask,
   verifySignature,
   type InstalledRepo,
 } from "@cloud-agent/github";
-import { enqueueTask, subscribeTaskEvents } from "@cloud-agent/queue";
+import { enqueueTask, enqueueReview, subscribeTaskEvents } from "@cloud-agent/queue";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const WEB_PUBLIC = path.join(REPO_ROOT, "apps", "web", "public");
@@ -175,6 +176,28 @@ async function handleWebhook(req: http.IncomingMessage, send: (code: number, bod
     return send(200, { ok: true });
   }
 
+  // Phase 5: every pull_request gets reviewed automatically (no opt-in label
+  // needed, same as a human reviewer would). Separate from the issue/`/agent`
+  // trigger below, and its own queue (apps/worker runs both).
+  if (event === "pull_request") {
+    const decision = decidePrReviewTrigger(event, payload);
+    if ("ignore" in decision) {
+      log(undefined, `ignored pull_request.${payload.action ?? ""}: ${decision.ignore}`);
+      return send(200, { ignored: decision.ignore });
+    }
+    const t = decision.trigger;
+    // ON CONFLICT DO NOTHING: this exact (pr, head_sha) may already be queued
+    // or reviewed (GitHub can redeliver, or fire close-together actions).
+    const review = await createPrReview({ installationId: t.installationId, owner: t.owner, repo: t.repo, prNumber: t.prNumber, headSha: t.headSha });
+    if (!review) {
+      log(undefined, `${t.owner}/${t.repo}#${t.prNumber}: ${t.headSha.slice(0, 7)} already queued/reviewed, skipping`);
+      return send(200, { duplicate: true });
+    }
+    await enqueueReview(review.id);
+    log(`review ${review.id}`, `queued review of ${t.owner}/${t.repo}#${t.prNumber} @ ${t.headSha.slice(0, 7)}`);
+    return send(202, { queued: true, reviewId: review.id });
+  }
+
   const decision = decideTrigger(event, payload);
   if ("ignore" in decision) {
     log(undefined, `ignored ${event}.${payload.action ?? ""}: ${decision.ignore}`);
@@ -195,7 +218,7 @@ async function handleWebhook(req: http.IncomingMessage, send: (code: number, bod
     source: "webhook",
   });
   await enqueueTask(task.id);
-  log(task.id, `queued, triggered by @${t.triggeredBy}`);
+  log(`task ${task.id}`, `queued, triggered by @${t.triggeredBy}`);
   send(202, { queued: true, taskId: task.id });
 }
 
@@ -295,8 +318,8 @@ async function readJson(req: http.IncomingMessage): Promise<unknown> {
   const raw = await readBody(req);
   return raw.length ? JSON.parse(raw.toString("utf8")) : {};
 }
-function log(taskId: number | undefined, line: string): void {
-  const prefix = taskId === undefined ? "" : `[task ${taskId}] `;
+function log(tag: string | undefined, line: string): void {
+  const prefix = tag === undefined ? "" : `[${tag}] `;
   console.log(`${new Date().toISOString().slice(11, 19)} ${prefix}${line}`);
 }
 

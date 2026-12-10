@@ -43,3 +43,29 @@ CREATE TABLE IF NOT EXISTS task_events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (task_id, seq)
 );
+
+-- Phase 5: one row per (pr, head_sha) review attempt. The UNIQUE constraint
+-- IS the dedupe: GitHub can redeliver `synchronize` for the same resulting
+-- commit, or fire `opened` and `synchronize` close together, and inserting
+-- the same (owner, repo, pr_number, head_sha) twice is a conflict apps/api
+-- turns into "already queued, skip" rather than two reviews of one commit.
+CREATE TABLE IF NOT EXISTS pr_reviews (
+  id               BIGSERIAL PRIMARY KEY,
+  installation_id  BIGINT NOT NULL,
+  owner            TEXT NOT NULL,
+  repo             TEXT NOT NULL,
+  pr_number        INTEGER NOT NULL,
+  head_sha         TEXT NOT NULL,
+  status           TEXT NOT NULL DEFAULT 'queued'
+                     CHECK (status IN ('queued', 'running', 'posted', 'no_verdict', 'error', 'aborted')),
+  verdict          TEXT CHECK (verdict IN ('approve', 'comment', 'request_changes')),
+  review_url       TEXT,
+  findings_posted  INTEGER,
+  findings_dropped INTEGER,
+  error            TEXT,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at      TIMESTAMPTZ,
+  UNIQUE (owner, repo, pr_number, head_sha)
+);
+
+CREATE INDEX IF NOT EXISTS pr_reviews_pr_idx ON pr_reviews (owner, repo, pr_number, created_at DESC);

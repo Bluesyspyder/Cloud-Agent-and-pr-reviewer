@@ -1,6 +1,6 @@
 # Cloud Coding Agent + PR Reviewer
 
-A hand-built coding agent that will grow into a cloud agent (issue in → PR out) and a PR reviewer. See [PROJECT_PLAN.md](PROJECT_PLAN.md) for the full plan. This repo currently covers **Phase 0** (core concepts), **Phase 1** (a CLI coding agent), **Phase 2** (running the agent's tools in a Docker sandbox), **Phase 3** (a GitHub App: label an issue, get a pull request) and **Phase 4** (a Postgres + Redis/BullMQ backend split into `api` and `worker`, with a web UI: start a task, watch it live, get a PR + diff).
+A hand-built coding agent that will grow into a cloud agent (issue in → PR out) and a PR reviewer. See [PROJECT_PLAN.md](PROJECT_PLAN.md) for the full plan. This repo currently covers **Phase 0** (core concepts), **Phase 1** (a CLI coding agent), **Phase 2** (running the agent's tools in a Docker sandbox), **Phase 3** (a GitHub App: label an issue, get a pull request), **Phase 4** (a Postgres + Redis/BullMQ backend split into `api` and `worker`, with a web UI: start a task, watch it live, get a PR + diff) and **Phase 5** (a PR reviewer: every pull request gets a real GitHub review, posted automatically).
 
 ## Setup
 
@@ -65,12 +65,13 @@ phase0/                 four standalone learning scripts
 packages/agent-core/    runAgent(): the loop, events, prompt, pricing
 packages/tools/         list_files, read_file, search, edit_file, write_file, bash + LocalWorkspace
 packages/sandbox/       DockerWorkspace + the sandbox image (docker/Dockerfile)
-packages/github/        webhook signatures, triggers, issue prompt, App auth, issue -> PR task
-packages/db/            Postgres schema (tasks, task_events), queries, migration
-packages/queue/         BullMQ queue + Redis pub/sub event bus
+packages/github/        webhook signatures, triggers, issue prompt, App auth, issue -> PR task, PR checkout + review posting
+packages/db/            Postgres schema (tasks, task_events, pr_reviews), queries, migration
+packages/queue/         BullMQ queue + Redis pub/sub event bus (agent-tasks, pr-reviews)
+packages/reviewer/      Phase 5: diff-line validation, review prompt + schema, runReview()
 apps/server/            Phase 3: one process, webhook -> runs the agent in-process
-apps/api/                Phase 4: webhooks, REST, SSE (npm run api) -- never runs the agent itself
-apps/worker/            Phase 4: BullMQ consumer that actually runs tasks (npm run worker)
+apps/api/                Phase 4+5: webhooks, REST, SSE (npm run api) -- never runs the agent or reviewer itself
+apps/worker/            Phase 4+5: BullMQ consumer that runs tasks AND reviews (npm run worker)
 apps/web/public/        Phase 4's web UI: plain HTML/CSS/JS served by apps/api
 apps/cli/               terminal UI: prints events, asks approval, writes run logs
 fixtures/toy-shop/      tiny repo with 4 planted bugs (answer key: fixtures/BUGS.md)
@@ -259,8 +260,44 @@ check for the standard `/login/oauth/authorize` redirect -- nothing else in
 `apps/api` needs to change, since everything downstream only checks "is there
 a valid session cookie".
 
-## Next: Phase 5 (PR reviewer)
+## Phase 5: PR reviewer (weeks 11–12)
 
-1. React to `pull_request` webhook events (opened, synchronize) the same way Phase 3 reacts to issues.
-2. Checkout the PR's diff, run checks (lint/tests) read-only, and ask the model for a structured verdict (summary + inline comments tied to diff lines).
-3. Post it with the Pull Request Reviews API; dedupe so re-pushing doesn't repeat old comments; filter low-confidence findings (precision over recall).
+Every non-draft pull request on an installed repo gets a real GitHub review, posted automatically -- no label or `/review` comment needed, the same trigger scope a human reviewer would have.
+
+```
+PR opened/pushed ──webhook──▶ apps/api ──decide + dedupe (owner,repo,pr,head_sha)──▶ pr_reviews row ──▶ queue
+                                                                                                           │
+            GitHub review: verdict + summary + inline comments  ◀── runReview() ──▶ apps/worker ◀────────┘
+                            (self-review downgraded to COMMENT)        │
+                                                              sandbox: clone PR head (network on) → network OFF → agent
+                                                              (read-only tools; PR code may be from an untrusted fork)
+```
+
+- **Trigger** ([events.ts](packages/github/src/events.ts), `decidePrReviewTrigger`): `pull_request` events `opened`, `synchronize`, `reopened`, `ready_for_review`; drafts are skipped. No opt-in label, unlike Phase 3's issue flow.
+- **Dedupe, not a lock:** [schema.sql](packages/db/src/schema.sql)'s `pr_reviews` table has `UNIQUE (owner, repo, pr_number, head_sha)`. `apps/api` inserts with `ON CONFLICT DO NOTHING` ([pr-review-queries.ts](packages/db/src/pr-review-queries.ts)) and just returns `202`/duplicate if a review for that exact commit is already queued or done -- re-delivered webhooks and overlapping pushes can't produce two reviews of the same diff.
+- **Checkout, never push** ([git.ts](packages/github/src/git.ts), `cloneRepoAtRef`): the sandbox clones `refs/pull/<N>/head` directly, which works for fork PRs too without needing push access to the fork. Same network-isolation pattern as Phase 3 -- network on only to clone, then off while the agent (and whatever code it's reviewing) runs.
+- **Structured verdict, not parsed text:** the model must call a `submit_review` tool ([schema.ts](packages/reviewer/src/schema.ts)) with a Zod-validated `{ summary, verdict, findings[] }` instead of free-text JSON that could be malformed or injected.
+- **Precision over recall** ([review.ts](packages/reviewer/src/review.ts)): low-confidence findings are dropped, and every remaining finding's `(path, line)` is checked against [diff.ts](packages/reviewer/src/diff.ts)'s parse of the actual unified diff -- a comment on a line that isn't part of the diff would be a GitHub 422, so it's dropped before posting instead. Posted comments are capped at 10.
+- **Self-review guard** ([review.ts](packages/reviewer/src/review.ts)): GitHub won't let an identity `APPROVE` or `REQUEST_CHANGES` its own PR. If the PR author is the App's own bot identity, the event is forced to `COMMENT` with a note explaining why, regardless of the model's verdict.
+- **Posting** ([review-api.ts](packages/github/src/review-api.ts)): one call to the Pull Request Reviews API with the verdict, summary, and inline comments (`side: "RIGHT"`, i.e. the new file).
+
+### One-time setup
+
+None beyond Phase 3+4: the GitHub App manifest already requested `pull_requests: write` and subscribes to `pull_request` events, and `npm run db:migrate` picks up the new `pr_reviews` table.
+
+### Run it
+
+Same processes as Phase 4:
+
+```bash
+npm run worker   # one terminal
+npm run api      # another terminal
+```
+
+Open a pull request against a repo the App is installed on. The worker log shows `queued review of ...`, then `posted <EVENT> (...)` with a link to the review.
+
+### A scope decision: no fix loop
+
+The plan's checklist includes a "fix loop (≤2)" -- letting the reviewer push small auto-fixes for its own findings. This pass deliberately stops at posting the review: auto-pushing to someone else's PR branch is a meaningfully bigger trust boundary than commenting on it (it needs write access to a branch the reviewer didn't create, and a runaway loop could spam commits), and the plan's two done-when criteria -- a planted bug gets one accurate comment, a clean PR gets a short approve -- don't need it. Verified live against both: a deliberately broken discount calculation got exactly one `blocking` inline comment on the right line, and a docs-only PR got `approve` with a short, accurate summary (posted as `COMMENT` in both cases here, since the test PRs were opened by the App's own bot token, which tripped the self-review guard).
+
+Known limit: if the host machine sleeps mid-review, BullMQ's lock-renewal heartbeat (a `setInterval`) misses its beat and logs `could not renew lock` / `Missing lock` once it wakes -- cosmetic, since Node doesn't kill the in-flight `await`, so the agent run and the GitHub post still complete exactly once; the `UNIQUE` constraint would also stop a genuine double-post. Not worth engineering around for a laptop dev setup; a production deployment would just run somewhere that doesn't sleep.
