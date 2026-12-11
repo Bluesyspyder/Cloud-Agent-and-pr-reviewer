@@ -68,7 +68,11 @@ export async function runReview(spec: ReviewSpec, deps: ReviewDeps): Promise<Rev
   try {
     log(`[${tag}] starting sandbox`);
     sandbox = await DockerWorkspace.create({ network: "bridge" });
-    const checkedOut = await cloneRepoAtRef(sandbox, spec.owner, spec.repo, `refs/pull/${spec.prNumber}/head`, await installationToken(octokit));
+    // Pin the exact commit the diff/line-index above were computed from,
+    // rather than the moving refs/pull/N/head: a push between the API calls
+    // above and this clone would otherwise check out newer code than the
+    // diff the model is being shown and the comments are validated against.
+    const checkedOut = await cloneRepoAtRef(sandbox, spec.owner, spec.repo, pr.head.sha, await installationToken(octokit));
     await sandbox.setNetwork(false);
     log(`[${tag}] checked out ${checkedOut.slice(0, 7)}, network off, reviewing`);
 
@@ -107,15 +111,21 @@ export async function runReview(spec: ReviewSpec, deps: ReviewDeps): Promise<Rev
     // ---- self-review guard: GitHub refuses APPROVE/REQUEST_CHANGES from the PR's own author ----
     const botLogin = deps.appSlug ? `${deps.appSlug}[bot]` : undefined;
     const selfAuthored = !!botLogin && pr.user?.login === botLogin;
+    const wantsRequestChanges = verdict.verdict === "request_changes";
     let event: ReviewOutcome["postedEvent"] =
-      verdict.verdict === "approve" ? "APPROVE" : verdict.verdict === "request_changes" && kept.length > 0 ? "REQUEST_CHANGES" : "COMMENT";
+      verdict.verdict === "approve" ? "APPROVE" : wantsRequestChanges && kept.length > 0 ? "REQUEST_CHANGES" : "COMMENT";
 
     let note = "";
     if (selfAuthored && event !== "COMMENT") {
       note += "\n\n_(Posted as a comment: GitHub doesn't allow a bot to approve or request changes on its own pull request.)_";
       event = "COMMENT";
+    } else if (wantsRequestChanges && event === "COMMENT") {
+      note += "\n\n_(Posted as a comment, not a change request: every finding backing that verdict was filtered out before posting.)_";
     }
-    if (dropped > 0) note += `\n\n_(${dropped} finding(s) omitted: low confidence, or not on a line this diff touches.)_`;
+    if (dropped > 0) {
+      const cappedAt = kept.length >= MAX_FINDINGS_POSTED ? ` (capped at ${MAX_FINDINGS_POSTED})` : "";
+      note += `\n\n_(${dropped} finding(s) omitted${cappedAt}: low confidence, not on a line this diff touches, or over the cap.)_`;
+    }
 
     const reviewUrl = await postPrReview(octokit, repoRef, spec.prNumber, {
       commitId: pr.head.sha,
